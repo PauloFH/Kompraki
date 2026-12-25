@@ -47,7 +47,7 @@ Os comandos do dia a dia estão no `justfile` da raiz. O CI usa os mesmos comand
 | `just testar` | Roda os testes do back e do front (`testar-back` e `testar-front` fazem um lado só) |
 | `just testar-unitarios` | Roda os testes unitários dos serviços da camada de aplicação do back |
 | `just testar-api [base]` | Roda por Docker (imagem do Hurl fixada) a suíte de `testes-api/` contra uma API já no ar (padrão `http://localhost:8080`) e grava o relatório JUnit em `testes-api/relatorio/junit.xml`. No Docker Desktop (macOS e Windows) precisa da rede host habilitada. Cada execução cadastra os mesmos códigos, então use uma instância de teste com armazenamento vazio |
-| `just testar-pipeline` | Testa o `scripts/proxima-rel.sh`, que calcula a próxima tag `rel`, em repositórios temporários, e o comando forçado do deploy (`scripts/deploy-producao.sh`). Precisa de `jq`; no Windows, do Git Bash |
+| `just testar-pipeline` | Testa o `scripts/proxima-rel.sh`, que calcula a próxima tag `rel`, em repositórios temporários. No Windows precisa do Git Bash |
 | `just qualidade [arquivo]` | Roda o PMD (back) e o ESLint (front) e grava os achados em `arquivo` (padrão `quality.txt`, na raiz); não falha quando há achados. No Windows precisa do Git Bash |
 
 ## Backend
@@ -307,4 +307,4 @@ gh workflow run deploy-producao.yml --ref develop -f tag=rel-1.0.0
 
 O W7 recompila e republica as imagens da tag, e o deploy grava os novos digests no `producao`. Se o `esperar` falhar, o `producao` já foi avançado e o Flux continua tentando aplicar: veja a Kustomization `kompraki/kompraki` no cluster e, para voltar, rode o W7 com a tag anterior. Reexecutar o job `deploy` só repete o `esperar` (o `producao` já tem aquele `k8s/`). Confira a compatibilidade das migrações com a versão anterior, pois o rollback troca só as imagens.
 
-Rode `bash scripts/deploy-producao.test.sh` (ou `just testar-pipeline`) para testar o comando forçado localmente.
+Rode `bash scripts/deploy-producao.test.sh` (precisa de `jq`) para testar o comando forçado localmente.

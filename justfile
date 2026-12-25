@@ -119,6 +119,8 @@ testar-api base="http://localhost:8080":
 testar-api base="http://localhost:8080":
     docker run --rm --network host -v "{{ justfile_directory() }}/testes-api:/testes-api" ghcr.io/orange-opensource/hurl:8.1.0 --test --glob "/testes-api/*.hurl" --variable {{ quote("base=" + base) }} --report-junit /testes-api/relatorio/junit.xml
 
-# testa o script que calcula a próxima tag rel (precisa de bash; no Windows, o Git Bash)
+# testa o script que calcula a próxima tag rel e o comando forçado do deploy (precisa de bash e jq;
+# no Windows, o Git Bash)
 testar-pipeline:
     bash scripts/proxima-rel.test.sh
+    bash scripts/deploy-producao.test.sh

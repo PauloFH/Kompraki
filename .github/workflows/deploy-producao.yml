@@ -80,6 +80,10 @@ jobs:
       packages: write
     env:
       TAG: ${{ needs.tag.outputs.tag }}
+    # o digest do índice multi-arquitetura de cada imagem, que o job deploy grava no producao
+    outputs:
+      digest-api: ${{ steps.imagens.outputs.digest-api }}
+      digest-front: ${{ steps.imagens.outputs.digest-front }}
     steps:
       - name: Checkout da configuração do W7
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -169,6 +173,7 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Publicar imagens no GHCR (amd64 e arm64)
+        id: imagens
         working-directory: release
         shell: bash
         env:
@@ -177,13 +182,33 @@ jobs:
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
-          for parte in api:backend/ecommerce front:frontend; do
-            docker buildx build --platform linux/amd64,linux/arm64 --push \
-              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-              -t "ghcr.io/paulofh/kompraki-${parte%%:*}:$TAG" "${parte#*:}"
-          done
           printf '### Publicação amd64 + arm64\n\n- Tag: `%s`\n- Commit: `%s`\n' "$TAG" "$COMMIT" >> "$GITHUB_STEP_SUMMARY"
+          for parte in api:backend/ecommerce front:frontend; do
+            nome=${parte%%:*}
+            docker buildx build --platform linux/amd64,linux/arm64 --push \
+              --metadata-file "$RUNNER_TEMP/$nome.json" \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              -t "ghcr.io/paulofh/kompraki-$nome:$TAG" "${parte#*:}"
+            digest=$(jq -r '."containerimage.digest" // ""' "$RUNNER_TEMP/$nome.json")
+            if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::O build de $nome não informou o digest publicado."
+              exit 1
+            fi
+            echo "digest-$nome=$digest" >> "$GITHUB_OUTPUT"
+            printf -- '- %s: `%s`\n' "$nome" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          done
 
+  # Deploy pelo Flux (infra-k3s/apps/kompraki/gitops.yaml). O cluster segue o branch producao, que só
+  # tem a pasta k8s/, e só este job o avança, depois da aprovação: a aprovação vale para tudo que vai
+  # ao ar, imagens e manifest, e um merge não muda o cluster sozinho.
+  # O manifest é o k8s/ da develop deste W7 (o commit que aparece na aprovação), com a tag e o digest
+  # das duas imagens gravados no k8s/kustomization.yaml. As rulesets da develop e da main exigem PR,
+  # então o registro do que está no ar fica só no producao (um commit "deploy: kompraki <tag>" por
+  # deploy). Dois casos:
+  #   novo     o producao ainda não tem este k8s/: um commit novo sobre a ponta dele;
+  #   repetir  já tem (re-run depois de falhar no esperar): segue para o esperar sem novo commit.
+  # Rollback: este W7 por disparo manual com a tag anterior (README, Produção).
+  # O push com o GITHUB_TOKEN não dispara outro workflow, e o producao não tem workflows.
   deploy:
     needs: [tag, publicar]
     runs-on: ubuntu-24.04
@@ -191,11 +216,94 @@ jobs:
     environment:
       name: producao
       url: https://kompraki.com.br
+    # só este job escreve no repositório, e só no branch producao
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.tag.outputs.tag }}
+      DIGEST_API: ${{ needs.publicar.outputs.digest-api }}
+      DIGEST_FRONT: ${{ needs.publicar.outputs.digest-front }}
     steps:
-      - name: Atualizar a VPS
+      # histórico completo: o commit novo do producao é feito e enviado daqui
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # As imagens que vão ao ar: a tag ainda aponta para o que o job publicar gerou, e o índice tem
+      # a versão linux/amd64 que o nó do cluster (conta2-micro-1) usa.
+      - name: Conferir as imagens
+        shell: bash
+        run: |
+          for parte in api front; do
+            imagem=ghcr.io/paulofh/kompraki-$parte
+            esperado=DIGEST_${parte^^}
+            esperado=${!esperado}
+            if [[ ! $esperado =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::O job publicar não informou o digest de $parte."
+              exit 1
+            fi
+            digest=$(docker buildx imagetools inspect "$imagem:$TAG" --format '{{.Manifest.Digest}}')
+            if [[ $digest != "$esperado" ]]; then
+              echo "::error::A tag $TAG de $imagem aponta para $digest, mas o job publicar gerou $esperado."
+              exit 1
+            fi
+            if ! docker buildx imagetools inspect --raw "$imagem@$digest" |
+              jq -e 'any(.manifests[]?; .platform.os == "linux" and .platform.architecture == "amd64")' > /dev/null; then
+              echo "::error::A imagem $imagem@$digest não tem a versão linux/amd64 que o cluster usa."
+              exit 1
+            fi
+            echo "vai ao ar: $imagem:$TAG@$digest"
+          done
+
+      - name: Avançar o producao
+        id: producao
         shell: bash
         env:
-          TAG: ${{ needs.tag.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          for parte in api front; do
+            export IMAGEM=ghcr.io/paulofh/kompraki-$parte DIGEST
+            DIGEST=DIGEST_${parte^^}
+            DIGEST=${!DIGEST}
+            yq -i '(.images[] | select(.name == strenv(IMAGEM)) | .newTag) = strenv(TAG) |
+              (.images[] | select(.name == strenv(IMAGEM)) | .digest) = strenv(DIGEST)' k8s/kustomization.yaml
+            gravado=$(yq '.images[] | select(.name == strenv(IMAGEM)) | .newTag + "@" + .digest' k8s/kustomization.yaml)
+            if [[ $gravado != "$TAG@$DIGEST" ]]; then
+              echo "::error::O k8s/kustomization.yaml ficou com $gravado para $IMAGEM."
+              exit 1
+            fi
+          done
+          git diff -- k8s/kustomization.yaml
+
+          # O producao recebe só a pasta k8s/ (o Flux não lê o resto) e anda só em fast-forward: cada
+          # deploy é um commit novo sobre a ponta dele, sem --force. Sem o resto da develop, o avanço
+          # nunca leva arquivos de .github/workflows, que o GITHUB_TOKEN não pode criar num branch.
+          git add -- k8s/kustomization.yaml
+          arvore=$(printf '040000 tree %s\tk8s\n' "$(git write-tree --prefix=k8s/)" | git mktree)
+          if ! git fetch -q origin refs/heads/producao; then
+            echo '::error::O branch producao não existe: crie-o com o k8s/ que está no ar (infra-k3s, apps/kompraki).'
+            exit 1
+          fi
+          pai=$(git rev-parse FETCH_HEAD)
+          if [[ $(git rev-parse "$pai^{tree}") == "$arvore" ]]; then
+            echo 'modo: repetir (o producao já tem este k8s/)'
+            exit 0
+          fi
+          echo 'modo: novo'
+          novo=$(git commit-tree "$arvore" -p "$pai" -m "deploy: kompraki $TAG (k8s/ de develop ${GITHUB_SHA::7})")
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$novo:refs/heads/producao"
+          printf 'producao: `%s` (%s)\n' "$(git rev-parse --short "$novo")" "$TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      # A chave é restrita ao scripts/deploy-producao.sh e só lê o cluster: até 10 min para o Flux
+      # aplicar, os rollouts terminarem e a loja responder.
+      - name: Esperar o Flux aplicar e a loja responder
+        shell: bash
+        env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_USER: ${{ vars.DEPLOY_USER }}
@@ -217,9 +325,10 @@ jobs:
           if ssh -F /dev/null -i "$ssh_dir/chave" -o BatchMode=yes -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
             -o UserKnownHostsFile="$ssh_dir/known_hosts" -o ConnectTimeout=10 \
-            -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "$DEPLOY_USER@$DEPLOY_HOST" "$TAG"; then
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "$DEPLOY_USER@$DEPLOY_HOST" \
+            "esperar $DIGEST_API $DIGEST_FRONT"; then
             printf 'Deploy verificado de `%s`.\n' "$TAG" >> "$GITHUB_STEP_SUMMARY"
           else
-            printf 'Deploy de `%s` falhou. Confira o resultado da recuperação no log do SSH.\n' "$TAG" >> "$GITHUB_STEP_SUMMARY"
+            printf 'Deploy de `%s` não confirmado: veja a Kustomization kompraki/kompraki no cluster. O producao já foi avançado; para voltar, rode este W7 com a tag anterior.\n' "$TAG" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi

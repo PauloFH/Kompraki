@@ -12,6 +12,8 @@ resources:
 # k8s/kustomization.yaml da ponta do producao.
 images:
   - name: ghcr.io/paulofh/kompraki-api
-    newTag: rel-1.0.1-amd64
+    newTag: rel-1.0.2
+    digest: sha256:b229d5108ada7c987961b3283b5a2d8fd5d04f6d8aad41fab3f1303e82f068c3
   - name: ghcr.io/paulofh/kompraki-front
-    newTag: rel-1.0.1-amd64
+    newTag: rel-1.0.2
+    digest: sha256:d086b830736ff9af173803a6bb29f4467e345a245b655a7b5577711ea03d8c29

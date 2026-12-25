@@ -1,4 +1,5 @@
-FROM eclipse-temurin:25-jdk AS build
+# O jar não depende da arquitetura: compila na máquina do build, sem emular a outra.
+FROM --platform=$BUILDPLATFORM eclipse-temurin:25-jdk AS build
 RUN apt-get update && apt-get install -y --no-install-recommends unzip && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY .mvn .mvn

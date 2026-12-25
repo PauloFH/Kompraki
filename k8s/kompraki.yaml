@@ -1,0 +1,155 @@
+# A carga do kompraki no cluster k3s: api + front numa VM pequena (amd64), banco no PostgreSQL
+# compartilhado (cluster banco/pg, banco e usuário "kompraki"). O Flux aplica esta pasta (k8s/, pelo
+# kustomization.yaml) com a conta kompraki/flux, que só mexe em deployments, services, configmaps,
+# pvcs, jobs e cronjobs do namespace kompraki.
+#
+# Como uma versão vai ao ar (W7, .github/workflows/deploy-producao.yml):
+#   1. o W6 marca a rel-X.Y.Z na main; o W7 compila, testa e publica as imagens da tag (amd64 e arm64);
+#   2. o job deploy espera a aprovação no ambiente producao do GitHub;
+#   3. aprovado, grava a tag e o digest das duas imagens no k8s/kustomization.yaml e avança o branch
+#      producao (só a pasta k8s/, a da develop do W7) com o commit "deploy: kompraki rel-X.Y.Z";
+#   4. o Flux (GitRepository e Kustomization kompraki/kompraki) segue o producao e aplica em até 1 min;
+#      o W7 espera os pods novos rodarem os digests e a loja responder (scripts/deploy-producao.sh).
+# Um merge na develop não muda o cluster: mudar este arquivo só vai ao ar com um deploy aprovado.
+# Rollback: o W7 por disparo manual com a tag anterior (README, Produção).
+# Não aplique este arquivo à mão: o Flux é o dono dele e desfaz a mudança feita só no cluster.
+#
+# O resto do namespace fica no infra-k3s/apps/kompraki/, aplicado pelo Flux como cluster-admin:
+# o Namespace (Pod Security "restricted"), as políticas kompraki-imagem-propria e
+# kompraki-deploy-so-imagem, a conta kompraki-deploy (que o W7 usa para o "esperar") e o tenant
+# (conta kompraki/flux, GitRepository e Kustomization). O Ingress fica no infra-k3s/entrada/rotas.yaml
+# e o Secret kompraki-banco (SPRING_DATASOURCE_URL/USERNAME/PASSWORD) é criado na VPS, nunca no git.
+# A kompraki-imagem-propria só aceita imagens que comecem com "ghcr.io/paulofh/kompraki-": por isso o
+# kustomization.yaml grava tag e digest juntos (ghcr.io/paulofh/kompraki-api:rel-X.Y.Z@sha256:...).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: kompraki
+  labels: {app: api}
+spec:
+  replicas: 1
+  strategy: {type: Recreate} # uma VM de 1 GB não comporta duas JVMs durante a troca
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: conta2-micro-1
+      tolerations:
+        - {key: tamanho, operator: Equal, value: micro, effect: NoSchedule}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 999 # usuário "api" da imagem
+        runAsGroup: 999
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: api
+          image: ghcr.io/paulofh/kompraki-api # tag e digest vêm do kustomization.yaml
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: SPRING_PROFILES_ACTIVE, value: postgres}
+            # a JVM respeita o limite do contêiner; heap pequeno e GC serial para caber na VM de 1 GB
+            - {name: JAVA_TOOL_OPTIONS, value: "-XX:MaxRAMPercentage=60 -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512k"}
+          envFrom:
+            - secretRef: {name: kompraki-banco} # SPRING_DATASOURCE_URL/USERNAME/PASSWORD
+          ports:
+            - {name: http, containerPort: 8080}
+          startupProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 5
+            failureThreshold: 60 # até 5 min para a JVM subir na VM pequena
+          readinessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 100m, memory: 450Mi}
+            limits: {memory: 450Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 64Mi}
+---
+# o front chega à api pelo nome do Service: NUXT_API_BASE=http://api:8080
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: kompraki
+spec:
+  selector: {app: api}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: front
+  namespace: kompraki
+  labels: {app: front}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: front}
+  template:
+    metadata:
+      labels: {app: front}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: conta2-micro-1
+      tolerations:
+        - {key: tamanho, operator: Equal, value: micro, effect: NoSchedule}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000 # usuário "node" da imagem
+        runAsGroup: 1000
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: front
+          image: ghcr.io/paulofh/kompraki-front # tag e digest vêm do kustomization.yaml
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: NUXT_API_BASE, value: "http://api:8080"}
+            - {name: NODE_ENV, value: production}
+            - {name: NODE_OPTIONS, value: "--max-old-space-size=160"}
+          ports:
+            - {name: http, containerPort: 3000}
+          readinessProbe:
+            httpGet: {path: /, port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 50m, memory: 220Mi}
+            limits: {memory: 220Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 32Mi}
+---
+# IP fixo, citado no README do infra-k3s (tabela de Services)
+apiVersion: v1
+kind: Service
+metadata:
+  name: front
+  namespace: kompraki
+spec:
+  clusterIP: 10.43.100.40
+  selector: {app: front}
+  ports:
+    - {name: http, port: 3000, targetPort: http}

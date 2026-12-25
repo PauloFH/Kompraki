@@ -273,28 +273,29 @@ A sequência que mostra os três workflows juntos está registrada na issue #32:
 
 ## Produção
 
-A loja responde em [kompraki.com.br](https://kompraki.com.br) e roda no cluster k3s da VPS, no namespace `kompraki` ([k8s/kompraki.yaml](k8s/kompraki.yaml)). A api e o front ficam numa VM pequena (amd64, `conta2-micro-1`), e o banco é o PostgreSQL compartilhado do cluster (`banco/pg`, banco e usuário `kompraki`, com backup contínuo). O Nuxt encaminha `/loja/**` para a API pelo Service `api` do cluster (`NUXT_API_BASE=http://api:8080`, o mesmo nome do Compose).
+A loja responde em [kompraki.com.br](https://kompraki.com.br) e roda no cluster k3s, no namespace `kompraki`. A api e o front ficam numa VM pequena (amd64, `conta2-micro-1`), e o banco é o PostgreSQL compartilhado do cluster (`banco/pg`, banco e usuário `kompraki`, com backup contínuo). O Nuxt encaminha `/loja/**` para a API pelo Service `api` do cluster (`NUXT_API_BASE=http://api:8080`, o mesmo nome do Compose). O HTTPS entra pela entrada única do cluster (Traefik no namespace `entrada`, Ingress `kompraki` no repositório `infra-k3s`).
+
+O cluster segue o branch `producao` deste repositório pelo Flux. Esse branch só tem a pasta `k8s/`: os Deployments e Services ([k8s/kompraki.yaml](k8s/kompraki.yaml)) e o [k8s/kustomization.yaml](k8s/kustomization.yaml), que fixa a tag e o digest de cada imagem. O resto do namespace (o Namespace com Pod Security `restricted`, as políticas `kompraki-imagem-propria` e `kompraki-deploy-so-imagem`, as contas `kompraki-deploy` e `flux`) fica no `infra-k3s`, em `apps/kompraki/`; o Secret `kompraki-banco` (`SPRING_DATASOURCE_*`) é criado na VPS, nunca no git. A política `kompraki-imagem-propria` só aceita imagens `ghcr.io/paulofh/kompraki-*`, volumes temporários e nada privilegiado.
 
 O [W7](.github/workflows/deploy-producao.yml) roda a partir de `develop` depois que o W6 publica uma tag com sucesso. O W7 seleciona a maior `rel-X.Y.Z`, compila as imagens arm64 a partir do commit da tag e roda `just testar-api` com PostgreSQL descartável (o `compose.producao.yml` só serve para essa validação). Depois publica no GHCR as imagens para **amd64 e arm64**. Os deploys são serializados.
 
-O HTTPS continua no proxy da VPS (Traefik em container), que só enxerga containers Docker. A ponte ([ponte/compose.yml](ponte/compose.yml), um HAProxy em modo TCP) carrega as regras de `kompraki.com.br` e `www.kompraki.com.br` e repassa as conexões ao Service `front` do cluster, no IP fixo `10.43.100.40`. Com o proxy da Cloudflare ligado, use o modo SSL/TLS **Full (strict)**: no modo Flexible, a Cloudflare fala HTTP com a VPS e o redirecionamento para HTTPS entra em loop.
+O job `deploy` espera a aprovação no ambiente `producao`. Aprovado, ele:
 
-### Configuração inicial
+1. confere que a tag ainda aponta para as imagens que o W7 publicou e que as duas têm a versão linux/amd64;
+2. grava a tag e o digest das duas imagens no `k8s/kustomization.yaml` e avança o `producao` (só em fast-forward) com um commit `deploy: kompraki rel-X.Y.Z` que tem só a pasta `k8s/` da `develop` do W7. As rulesets da `develop` e da `main` exigem PR, então o registro do que está no ar fica só no `producao`;
+3. pela chave de deploy, roda `esperar <digest-api> <digest-front>` na VPS ([scripts/deploy-producao.sh](scripts/deploy-producao.sh), comando forçado que só lê o cluster): espera até 10 minutos o Flux aplicar, os pods rodarem esses digests e a loja responder no front e numa consulta de estoque por HTTPS.
 
-1. No cluster, aplique o namespace, as políticas e os Deployments, e as permissões do deploy:
-   ```bash
-   sudo k3s kubectl apply -f k8s/kompraki.yaml -f k8s/deploy-rbac.yaml
-   ```
-   O namespace usa Pod Security `restricted`, e a política `kompraki-imagem-propria` só aceita imagens `ghcr.io/paulofh/kompraki-*`, volumes temporários e nada privilegiado. Assim, uma chave de deploy roubada não vira acesso à VPS.
-2. O banco e o usuário `kompraki` são criados no cluster `banco/pg`, com a senha no Secret `banco/pg-kompraki`. A api lê a URL, o usuário e a senha do Secret `kompraki/kompraki-banco` (`SPRING_DATASOURCE_*`). Os dois Secrets são criados na VPS, nunca neste repositório.
-3. Em `/srv/kompraki`, instale `scripts/deploy-producao.sh` e a pasta `ponte/`. A conta de deploy é `kompraki-deploy`, sem senha e sem `sudo`. Ela precisa do Docker (só para conferir o manifesto das imagens e manter a ponte), de `kubectl` com o kubeconfig `~/.kube/kompraki-deploy.yaml` (token da conta `kompraki-deploy`, que só troca as imagens da api e do front) e de `bash`, `flock`, `curl` e `jq`. Use um par de chaves exclusivo para o W7, registrado no `authorized_keys` de `kompraki-deploy` com:
+Um merge na `develop` não muda o cluster: uma mudança em `k8s/` só vai ao ar no próximo deploy aprovado, junto com as imagens da tag. Não aplique `k8s/` à mão: o Flux é o dono desses objetos e desfaz a mudança feita só no cluster.
 
-   ```text
-   restrict,command="/usr/bin/bash /srv/kompraki/scripts/deploy-producao.sh" ssh-ed25519 CHAVE_PUBLICA_DO_W7
-   ```
+### Configuração da VPS
 
-4. Em **Settings → Environments → producao**, adicione os segredos `DEPLOY_HOST` e `DEPLOY_SSH_KEY` (chave privada do W7 apta a uso não interativo). Configure `DEPLOY_USER=kompraki-deploy` e `DEPLOY_KNOWN_HOSTS` como variáveis do ambiente. A segunda variável recebe a linha completa de `known_hosts` para o host configurado, com a chave do servidor conferida contra a impressão digital fornecida pelo administrador. Permita deploy pela branch `develop` sem aprovação manual para automatizar as releases.
-5. Os pacotes `ghcr.io/paulofh/kompraki-api` e `ghcr.io/paulofh/kompraki-front` são públicos: o cluster baixa sem credencial.
+A conta de deploy é `kompraki-deploy`, sem senha e sem `sudo`, com `kubectl`, `bash`, `curl` e `jq`. O kubeconfig `~/.kube/kompraki-deploy.yaml` usa o token da conta `kompraki-deploy`, que o `esperar` usa só para ler os Deployments e os pods do namespace. Instale `scripts/deploy-producao.sh` em `/srv/kompraki/scripts/` e registre um par de chaves exclusivo para o W7 no `authorized_keys` de `kompraki-deploy`:
+
+```text
+restrict,command="/usr/bin/bash /srv/kompraki/scripts/deploy-producao.sh" ssh-ed25519 CHAVE_PUBLICA_DO_W7
+```
+
+Em **Settings → Environments → producao** ficam os segredos `DEPLOY_HOST` e `DEPLOY_SSH_KEY`; `DEPLOY_USER=kompraki-deploy` e `DEPLOY_KNOWN_HOSTS` (a linha completa de `known_hosts` do host, conferida contra a impressão digital fornecida pelo administrador) são variáveis do repositório. Os pacotes `ghcr.io/paulofh/kompraki-api` e `ghcr.io/paulofh/kompraki-front` são públicos: o cluster baixa sem credencial.
 
 ### Reimplantar ou voltar uma versão
 
@@ -304,8 +305,6 @@ Em **Actions → Deploy de produção → Run workflow**, selecione `develop` e 
 gh workflow run deploy-producao.yml --ref develop -f tag=rel-1.0.0
 ```
 
-Antes de mexer em qualquer coisa, a VPS confere que as duas imagens da tag têm a versão amd64. As tags `rel-1.0.0` e `rel-1.0.1` foram publicadas só para arm64 e por isso são recusadas. A `rel-1.0.1` que está no ar foi compilada para amd64 à parte, na migração para o cluster.
+O W7 recompila e republica as imagens da tag, e o deploy grava os novos digests no `producao`. Se o `esperar` falhar, o `producao` já foi avançado e o Flux continua tentando aplicar: veja a Kustomization `kompraki/kompraki` no cluster e, para voltar, rode o W7 com a tag anterior. Reexecutar o job `deploy` só repete o `esperar` (o `producao` já tem aquele `k8s/`). Confira a compatibilidade das migrações com a versão anterior, pois o rollback troca só as imagens.
 
-Depois a VPS troca as imagens da api e do front, espera os pods ficarem prontos, verifica o front e uma consulta de estoque por HTTPS e grava a versão em `.deploy/versao-ativa`. Se a atualização falhar, o script volta às imagens que estavam no ar, verifica a recuperação e o W7 termina com falha. Confira a compatibilidade das migrações com a versão anterior, pois o rollback troca só as imagens.
-
-No aceite, confira o HTTPS do front e da API, as imagens amd64 e arm64 no GHCR, o rollback por disparo manual e um W6 com falha sem publicação ou deploy pelo W7. Rode `bash scripts/deploy-producao.test.sh` para testar os caminhos de recuperação localmente.
+Rode `bash scripts/deploy-producao.test.sh` (precisa de `jq`) para testar o comando forçado localmente.

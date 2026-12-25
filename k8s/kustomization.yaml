@@ -1,0 +1,17 @@
+# O que o Flux aplica deste repositório (só a carga do kompraki; o resto está no
+# infra-k3s/apps/kompraki/).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - kompraki.yaml
+# Gravado pelo job deploy do W7 no branch producao, depois da aprovação no ambiente producao: a tag
+# rel-X.Y.Z e o digest do índice multi-arquitetura de cada imagem. A imagem fica
+# ghcr.io/paulofh/kompraki-<parte>:<tag>@<digest>: o digest fixa o que roda, e a tag mantém o prefixo
+# que a política kompraki-imagem-propria exige. Nesta develop fica a versão que estava no ar quando o
+# Flux assumiu (a rel-1.0.1 compilada à parte para amd64, sem digest); o que está no ar de fato é o
+# k8s/kustomization.yaml da ponta do producao.
+images:
+  - name: ghcr.io/paulofh/kompraki-api
+    newTag: rel-1.0.1-amd64
+  - name: ghcr.io/paulofh/kompraki-front
+    newTag: rel-1.0.1-amd64
